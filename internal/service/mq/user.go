@@ -6,6 +6,7 @@ package mq
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -28,7 +30,6 @@ import (
 	"github.com/hashicorp/terraform-provider-aws/internal/errs"
 	"github.com/hashicorp/terraform-provider-aws/internal/framework"
 	"github.com/hashicorp/terraform-provider-aws/internal/framework/flex"
-	fwtypes "github.com/hashicorp/terraform-provider-aws/internal/framework/types"
 	"github.com/hashicorp/terraform-provider-aws/internal/tfresource"
 	"github.com/hashicorp/terraform-provider-aws/names"
 )
@@ -64,48 +65,76 @@ func (r *resourceUser) Schema(ctx context.Context, request resource.SchemaReques
 	response.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
 			"broker_id": schema.StringAttribute{
-				Required: true,
+				Required:    true,
+				Description: "The ID of the broker where the user will be created.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"console_access": schema.BoolAttribute{
-				Optional: true,
+				Optional:    true,
+				Description: "Whether to enable console access for the user.",
 				PlanModifiers: []planmodifier.Bool{
-					consoleAccessPlanModifier{},
+					&consoleAccessPlanModifier{},
 				},
 			},
 			"groups": schema.ListAttribute{
 				ElementType: types.StringType,
 				Optional:    true,
+				Description: "List of groups to which the user belongs.",
 				PlanModifiers: []planmodifier.List{
-					listSortModifier{},
+					&listSortModifier{},
+					&groupsPlanModifier{},
 				},
 			},
 			"id": framework.IDAttribute(),
 			"password": schema.StringAttribute{
-				Required:  true,
-				Sensitive: true,
+				Required:    true,
+				Sensitive:   true,
+				Description: "The password for the user. Must be at least 12 characters long.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(12),
 				},
 			},
 			"replication_user": schema.BoolAttribute{
-				Optional: true,
+				Optional:    true,
+				Description: "Whether the user is a replication user.",
 			},
 			"username": schema.StringAttribute{
-				Required: true,
+				Required:    true,
+				Description: "The username for the MQ user.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
+		},
+		Blocks: map[string]schema.Block{
 			// Pending changes information returned by the AWS API. This is a
 			// computed-only attribute that tracks pending modifications to
 			// the user.
-			"pending": schema.ObjectAttribute{
-				CustomType: fwtypes.NewObjectTypeOf[pendingModel](ctx),
-				Computed:   true,
-				Optional:   false,
+			"pending": schema.SingleNestedBlock{
+				Description: "Tracks pending modifications returned by the AWS MQ API. This field allows you to monitor changes that are actively being processed before they are fully applied.",
+				Attributes: map[string]schema.Attribute{
+					"pending_change": schema.StringAttribute{
+						Computed:    true,
+						Optional:    false,
+						Description: "The type of pending change. Valid values are CREATE, UPDATE, or DELETE.",
+					},
+					"console_access": schema.BoolAttribute{
+						Computed:    true,
+						Optional:    false,
+						Description: "The pending console access value if a change to console access is being processed.",
+					},
+					"groups": schema.ListAttribute{
+						ElementType: types.StringType,
+						Computed:    true,
+						Optional:    false,
+						Description: "The pending groups value if a change to groups is being processed.",
+						PlanModifiers: []planmodifier.List{
+							&listSortModifier{},
+						},
+					},
+				},
 			},
 		},
 	}
@@ -272,27 +301,27 @@ func findUserByID(ctx context.Context, conn *mq.Client, brokerID string, id stri
 	return output, nil
 }
 
+// resourceUserData represents the Terraform resource model for an MQ user.
 type resourceUserData struct {
-	BrokerID        types.String                        `tfsdk:"broker_id"`
-	ConsoleAccess   types.Bool                          `tfsdk:"console_access"`
-	Groups          types.List                          `tfsdk:"groups"`
-	ID              types.String                        `tfsdk:"id"`
-	Password        types.String                        `tfsdk:"password"`
-	ReplicationUser types.Bool                          `tfsdk:"replication_user"`
-	Username        types.String                        `tfsdk:"username"`
-	Pending         fwtypes.ObjectValueOf[pendingModel] `tfsdk:"pending"` // Computed-only field tracking pending AWS changes
+	BrokerID        types.String `tfsdk:"broker_id"`
+	ConsoleAccess   types.Bool   `tfsdk:"console_access"`
+	Groups          types.List   `tfsdk:"groups"`
+	ID              types.String `tfsdk:"id"`
+	Password        types.String `tfsdk:"password"`
+	ReplicationUser types.Bool   `tfsdk:"replication_user"`
+	Username        types.String `tfsdk:"username"`
+	Pending         types.Object `tfsdk:"pending"` // Computed-only field tracking pending AWS changes
 }
 
-// pendingModel represents pending changes to an MQ user. AWS MQ may return this
-// information when modifications are queued but not yet applied.
-// NOTE: The AWS API also returns a pending.groups field which is intentionally
-// not included in this model. Future implementations may add support for it if
-// needed.
+// pendingModel represents pending changes to an MQ user returned by the AWS API.
+// This information is populated when modifications are queued but not yet applied.
 type pendingModel struct {
-	ConsoleAccess types.Bool                              `tfsdk:"console_access"`
-	PendingChange fwtypes.StringEnum[awstypes.ChangeType] `tfsdk:"pending_change"`
+	ConsoleAccess types.Bool   `tfsdk:"console_access"`
+	PendingChange types.String `tfsdk:"pending_change"`
+	Groups        types.List   `tfsdk:"groups"`
 }
 
+// refreshFromOutput populates the resource data from the AWS API response.
 func (rd *resourceUserData) refreshFromOutput(ctx context.Context, out *mq.DescribeUserOutput) diag.Diagnostics {
 	if out == nil {
 		return nil
@@ -309,25 +338,46 @@ func (rd *resourceUserData) refreshFromOutput(ctx context.Context, out *mq.Descr
 	// If there are pending changes, populate with actual values; otherwise use
 	// an empty struct.
 	if out.Pending != nil {
-		pending, d := fwtypes.NewObjectValueOf(ctx, &pendingModel{
-			ConsoleAccess: flex.BoolToFramework(ctx, out.Pending.ConsoleAccess),
-			PendingChange: fwtypes.StringEnumValue(out.Pending.PendingChange),
-		})
+		p, d := flattenPending(ctx, out.Pending)
 		if d.HasError() {
 			return d
 		}
-		rd.Pending = pending
+		rd.Pending = p
 	} else {
 		// Initialize with empty values when no pending changes exist.
-		pending, d := fwtypes.NewObjectValueOf(ctx, &pendingModel{})
-		if d.HasError() {
-			return d
+		attributeTypes := map[string]attr.Type{
+			"console_access": types.BoolType,
+			"pending_change": types.StringType,
+			"groups":         types.ListType{ElemType: types.StringType},
 		}
-		rd.Pending = pending
+		rd.Pending = types.ObjectNull(attributeTypes)
 	}
 	return nil
 }
 
+// flattenPending converts AWS API pending changes to a Terraform object value.
+func flattenPending(ctx context.Context, out *awstypes.UserPendingChanges) (types.Object, diag.Diagnostics) {
+	// Create attribute types map manually to match schema
+	attributeTypes := map[string]attr.Type{
+		"console_access": types.BoolType,
+		"pending_change": types.StringType,
+		"groups":         types.ListType{ElemType: types.StringType},
+	}
+
+	if out == nil {
+		return types.ObjectNull(attributeTypes), nil
+	}
+
+	attrs := map[string]attr.Value{
+		"pending_change": types.StringValue(string(out.PendingChange)),
+		"console_access": flex.BoolToFramework(ctx, out.ConsoleAccess),
+		"groups":         flex.FlattenFrameworkStringValueList(ctx, out.Groups),
+	}
+
+	return types.ObjectValue(attributeTypes, attrs)
+}
+
+// userHasChanges determines if the plan contains changes compared to the current state.
 func userHasChanges(plan, state resourceUserData) bool {
 	return !plan.ConsoleAccess.Equal(state.ConsoleAccess) ||
 		!plan.Groups.Equal(state.Groups) ||
@@ -338,7 +388,7 @@ func userHasChanges(plan, state resourceUserData) bool {
 // Custom Plan Modifier: Sorts list items
 type listSortModifier struct{}
 
-func (m listSortModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+func (m *listSortModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
 	// Get plan value
 	planValue := req.PlanValue
 
@@ -367,11 +417,11 @@ func (m listSortModifier) PlanModifyList(ctx context.Context, req planmodifier.L
 	resp.PlanValue = sortedList
 }
 
-func (m listSortModifier) Description(ctx context.Context) string {
+func (m *listSortModifier) Description(ctx context.Context) string {
 	return "Sorts the list elements alphabetically."
 }
 
-func (m listSortModifier) MarkdownDescription(ctx context.Context) string {
+func (m *listSortModifier) MarkdownDescription(ctx context.Context) string {
 	return "Sorts the list elements alphabetically."
 }
 
@@ -381,7 +431,7 @@ func (m listSortModifier) MarkdownDescription(ctx context.Context) string {
 // current state value instead.
 type consoleAccessPlanModifier struct{}
 
-func (c consoleAccessPlanModifier) PlanModifyBool(ctx context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+func (c *consoleAccessPlanModifier) PlanModifyBool(ctx context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
 	var state *resourceUserData
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -403,10 +453,51 @@ func (c consoleAccessPlanModifier) PlanModifyBool(ctx context.Context, req planm
 	}
 }
 
-func (c consoleAccessPlanModifier) Description(_ context.Context) string {
+func (c *consoleAccessPlanModifier) Description(_ context.Context) string {
 	return "Prevents unnecessary updates when the planned console_access value matches a pending change in AWS."
 }
 
-func (c consoleAccessPlanModifier) MarkdownDescription(_ context.Context) string {
+func (c *consoleAccessPlanModifier) MarkdownDescription(_ context.Context) string {
 	return "Prevents unnecessary updates when the planned `console_access` value matches a pending change in AWS."
+}
+
+// groupsPlanModifier prevents unnecessary updates when the planned groups value
+// matches a pending change in AWS. This avoids triggering an update when the
+// change is already queued on the AWS side, keeping the current state value instead.
+type groupsPlanModifier struct{}
+
+func (g *groupsPlanModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	var state *resourceUserData
+
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if state == nil || state.Pending.IsNull() {
+		return
+	}
+	var pm pendingModel
+	resp.Diagnostics.Append(state.Pending.As(ctx, &pm, basetypes.ObjectAsOptions{})...)
+	if !pm.Groups.IsNull() && !pm.Groups.IsUnknown() && !req.PlanValue.IsNull() && !req.PlanValue.IsUnknown() {
+		var pendingGroups []string
+		resp.Diagnostics.Append(pm.Groups.ElementsAs(ctx, &pendingGroups, false)...)
+
+		var planGroups []string
+		resp.Diagnostics.Append(req.PlanValue.ElementsAs(ctx, &planGroups, false)...)
+
+		sort.Strings(pendingGroups)
+		sort.Strings(planGroups)
+
+		if slices.Equal(planGroups, pendingGroups) {
+			resp.PlanValue = req.StateValue
+		}
+	}
+}
+
+func (g *groupsPlanModifier) Description(_ context.Context) string {
+	return "Prevents unnecessary updates when the planned groups value matches a pending change in AWS."
+}
+
+func (g *groupsPlanModifier) MarkdownDescription(_ context.Context) string {
+	return "Prevents unnecessary updates when the planned `groups` value matches a pending change in AWS."
 }
